@@ -7,6 +7,7 @@
 - [Sample Prompt — How I Instructed Cursor](#sample-prompt--how-i-instructed-cursor)
 - [Human Review — Corrections to AI Output](#human-review--corrections-to-ai-output)
 - [Verification](#verification)
+- [Live Concurrency Test — Atomic Stock Proof](#live-concurrency-test--atomic-stock-proof)
 - [Design Decision — Health Check Endpoint](#design-decision--health-check-endpoint)
 
 ## Overview
@@ -249,6 +250,37 @@ manually through Swagger:
 | PUT on Shipped order | 400 blocked | Passed |
 | PATCH stock positive | 200 stock increased | Passed |
 | PATCH stock negative exceeds stock | 400 | Passed |
+
+---
+
+### Live Concurrency Test — Atomic Stock Proof
+
+To prove the atomic stock operation works under real concurrent
+load, I ran a live race test against the running Docker environment.
+
+Setup:
+
+- Set one product `stockQuantity` to `1`
+- Fired two simultaneous `POST /api/orders/checkout` requests
+  for the same product with quantity `1`
+
+Result:
+
+| Request | HTTP Status | Outcome |
+|---------|-------------|---------|
+| First   | 201 Created | Order created, stock decremented |
+| Second  | 400 Bad Request | "Stock reservation failed. Please retry." |
+
+MongoDB after both requests: `stockQuantity = 0` (not -1)
+
+This proves the `FindOneAndUpdateAsync` compound filter prevents
+double-selling. The second request found `stockQuantity` already 0,
+failed the `Gte` filter, returned null, and the service correctly
+rejected it.
+
+A two-step read-then-write pattern would have allowed both requests
+to pass the stock check and produce `stockQuantity = -1`. The atomic
+operation makes that impossible.
 
 ---
 
