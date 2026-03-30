@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+.git/
+.gitignore
+*.user
+.DS_Store
+CommerceHub.Tests/
+*.md
+docker-compose.yml
+.dockerignore

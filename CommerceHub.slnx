@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="CommerceHub.API/CommerceHub.API.csproj" />
+  <Project Path="CommerceHub.Tests/CommerceHub.Tests.csproj" />
+</Solution>

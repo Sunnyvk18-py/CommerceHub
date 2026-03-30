@@ -1,0 +1,86 @@
+version: "3.8"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: CommerceHub.API/Dockerfile
+    container_name: commercehub_api
+    ports:
+      - "5000:8080"
+    environment:
+      - MongoDbSettings__ConnectionString=mongodb://mongodb:27017
+      - MongoDbSettings__DatabaseName=commercehub
+      - RabbitMqSettings__HostName=rabbitmq
+      - RabbitMqSettings__UserName=guest
+      - RabbitMqSettings__Password=guest
+      - RabbitMqSettings__ExchangeName=commerce.hub.exchange
+      - RabbitMqSettings__QueueName=order.created.queue
+      - RabbitMqSettings__RoutingKey=order.created
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+
+  mongodb:
+    image: mongo:7.0
+    container_name: commercehub_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: commercehub_rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      - RABBITMQ_DEFAULT_USER=guest
+      - RABBITMQ_DEFAULT_PASS=guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mongo-seed:
+    image: mongo:7.0
+    container_name: commercehub_mongo_seed
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: >
+      mongosh mongodb://mongodb:27017/commercehub --eval "
+        db.products.drop();
+        db.products.insertMany([
+          {
+            name: 'Wireless Mouse',
+            price: NumberDecimal('29.99'),
+            stockQuantity: 100
+          },
+          {
+            name: 'Mechanical Keyboard',
+            price: NumberDecimal('89.99'),
+            stockQuantity: 50
+          },
+          {
+            name: 'USB-C Hub',
+            price: NumberDecimal('49.99'),
+            stockQuantity: 75
+          }
+        ]);
+        print('Seed complete');
+      "
+
+volumes:
+  mongo_data:
