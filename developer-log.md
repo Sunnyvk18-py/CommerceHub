@@ -75,8 +75,9 @@ Requirements:
 Why this structure worked:
 
 - Single method, single file, single responsibility
-- The filter condition was specified exactly — no room for the AI
-  to use a two-step read-then-write pattern
+- The intent was specified clearly — no read-then-write,
+  atomic only — leaving no room for the AI to choose
+  the wrong pattern
 - The Rules section explicitly blocked common AI mistakes
 - The build verification step caught errors immediately
 - Each prompt built on the previous confirmed working state
