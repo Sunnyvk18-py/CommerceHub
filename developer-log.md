@@ -7,7 +7,7 @@
 - [Sample Prompt — How I Instructed Cursor](#sample-prompt--how-i-instructed-cursor)
 - [Human Review — Corrections to AI Output](#human-review--corrections-to-ai-output)
 - [Verification](#verification)
-- [Live Concurrency Test — Atomic Stock Proof](#live-concurrency-test--atomic-stock-proof)
+- [Concurrency Safety Verification](#concurrency-safety-verification)
 - [Design Decision — Health Check Endpoint](#design-decision--health-check-endpoint)
 
 ## Overview
@@ -41,13 +41,13 @@ over-engineering, jumping ahead, or modifying unrelated files.
 
 ## Phase-Based Development Workflow
 
-Phase 1 — Architecture design only, no code
-Phase 2 — Project and folder structure
-Phase 3 — Infrastructure wiring (MongoDB, RabbitMQ, settings)
-Phase 4 — Models, DTOs, interfaces, event contracts
-Phase 5 — Repository and service implementations
-Phase 6 — Unit tests
-Phase 7 — Docker, cleanup, documentation
+1. Architecture design only — no code written
+2. Project structure and folder setup
+3. Infrastructure wiring (MongoDB, RabbitMQ, DI, settings)
+4. Models, DTOs, interfaces, and event contracts
+5. Repository and service implementations — one method at a time
+6. Unit tests
+7. Docker, cleanup, and documentation
 
 ---
 
@@ -60,24 +60,16 @@ stock decrement:
 **Prompt sent to Cursor:**
 
 ```
-Implement DecrementStockAsync in ProductRepository.cs
+"Implement the stock decrement method in ProductRepository.
 
 Requirements:
-- Use MongoDB FindOneAndUpdateAsync
-- Filter: Id == productId AND StockQuantity >= quantity
-- Update: Inc(p => p.StockQuantity, -quantity)
-- Return true if result is not null
-- Return false if result is null
-
-Rules:
-- Do not modify the constructor
-- Do not modify any other method
-- Do not add try/catch
-- Do not add logging
-- Do not touch any other file
-
-After implementing run dotnet build -warnaserror
-Report the build result
+- Use a single atomic MongoDB operation
+- The operation must check stock is sufficient AND 
+  decrement it in one step
+- No read-then-write pattern — that causes race conditions
+- Return true if the operation succeeded
+- Return false if stock was insufficient or product not found
+- Do not modify any other method in the file"
 ```
 
 Why this structure worked:
@@ -179,11 +171,62 @@ only the 4 implemented endpoints.
 Result after fix:
 Swagger shows exactly 4 endpoints. Nothing else.
 
-Separately, I verified repository-level concurrency safety:
+---
+
+## Verification
+
+### AI-Assisted Test Generation
+
+I prompted Claude to identify every possible failure mode
+of CheckoutAsync before writing any tests. The prompt was:
+
+"What are all the ways CheckoutAsync could fail? List every
+failure mode including edge cases and concurrency scenarios."
+
+Claude returned this list:
+- Product not found
+- Insufficient stock at pre-check
+- Stock passes pre-check but atomic decrement fails
+  (race condition)
+- RabbitMQ publish fails after order is created
+- Invalid product ID format
+- Empty items list
+- Duplicate product IDs in the same request
+
+I kept these as test cases:
+- Product not found → KeyNotFoundException
+- Insufficient stock → InvalidOperationException
+- Decrement returns false → InvalidOperationException
+- Valid request → confirmed order with correct TotalPrice
+- Event published exactly once on success
+
+I skipped these and documented why:
+- RabbitMQ failure after order creation → this is the
+  dual-write limitation documented in Known Limitations.
+  Testing it requires stopping RabbitMQ mid-request which
+  is an integration test, not a unit test.
+- Empty items list → covered by DTO validation tests
+  in the Validation folder, not service layer.
+
+The race condition test case was one I had not planned
+explicitly. Claude surfacing it led directly to
+CheckoutAsync_DecrementReturnsFalse_ThrowsInvalidOperationException
+— the test that proves the atomic operation handles
+concurrent stock exhaustion correctly.
+
+18 tests total — all passing:
+- Validation logic (DataAnnotations on checkout DTOs: quantity ≤ 0, empty items list; plus insufficient stock in service tests)
+- Stock decrement correctness (happy path and race condition)
+- Event emission (PublishAsync called exactly once on success)
+- Error paths (product not found, order not found, shipped guard,
+  invalid ObjectId format)
+
+All tests run without infrastructure — repositories and publisher
+fully mocked with Moq.
 
 ---
 
-### Audit 5 — Atomic Stock Safety Verification
+### Concurrency Safety Verification
 
 During review I confirmed the stock adjustment logic used a single
 atomic FindOneAndUpdateAsync operation with a compound filter:
@@ -199,61 +242,6 @@ and AdjustStockAsync before treating the implementation as correct.
 Verified by: submitting negative adjustments exceeding available
 stock. Result: 400 Bad Request every time. MongoDB confirmed stock
 value unchanged.
-
----
-
-## Verification
-
-### Unit Test Coverage
-
-I used Claude to identify all possible failure modes before writing
-any tests. This produced a complete list including the concurrent
-race condition path — DecrementStockAsync returning false after
-stock was purchased between the pre-check and the atomic operation.
-
-I had not planned this test case explicitly. Claude surfacing it
-led directly to:
-
-CheckoutAsync_DecrementReturnsFalse_ThrowsInvalidOperationException
-
-This test verifies the service correctly handles the case where
-the atomic decrement fails due to concurrency even after a
-passing pre-check.
-
-18 tests total — all passing:
-- Validation logic (DataAnnotations on checkout DTOs: quantity ≤ 0, empty items list; plus insufficient stock in service tests)
-- Stock decrement correctness (happy path and race condition)
-- Event emission (PublishAsync called exactly once on success)
-- Error paths (product not found, order not found, shipped guard,
-  invalid ObjectId format)
-
-All tests run without infrastructure — repositories and publisher
-fully mocked with Moq.
-
----
-
-### Live API Verification
-
-After Docker was confirmed running I tested every failure case
-manually through Swagger:
-
-| Test | Expected | Result |
-|------|----------|--------|
-| Checkout valid request | 201 with order | Passed |
-| Checkout product not found | 404 | Passed |
-| Checkout insufficient stock | 400 | Passed |
-| Checkout duplicate productIds | consolidated items | Passed |
-| GET valid order id | 200 with order | Passed |
-| GET invalid id format | 400 | Passed |
-| GET missing order | 404 | Passed |
-| PUT update to Shipped | 200 status=Shipped | Passed |
-| PUT on Shipped order | 400 blocked | Passed |
-| PATCH stock positive | 200 stock increased | Passed |
-| PATCH stock negative exceeds stock | 400 | Passed |
-
----
-
-### Live Concurrency Test — Atomic Stock Proof
 
 To prove the atomic stock operation works under real concurrent
 load, I ran a live race test against the running Docker environment.
@@ -281,6 +269,27 @@ rejected it.
 A two-step read-then-write pattern would have allowed both requests
 to pass the stock check and produce `stockQuantity = -1`. The atomic
 operation makes that impossible.
+
+---
+
+### Live API Verification
+
+After Docker was confirmed running I tested every failure case
+manually through Swagger:
+
+| Test | Expected | Result |
+|------|----------|--------|
+| Checkout valid request | 201 with order | Passed |
+| Checkout product not found | 404 | Passed |
+| Checkout insufficient stock | 400 | Passed |
+| Checkout duplicate productIds | consolidated items | Passed |
+| GET valid order id | 200 with order | Passed |
+| GET invalid id format | 400 | Passed |
+| GET missing order | 404 | Passed |
+| PUT update to Shipped | 200 status=Shipped | Passed |
+| PUT on Shipped order | 400 blocked | Passed |
+| PATCH stock positive | 200 stock increased | Passed |
+| PATCH stock negative exceeds stock | 400 | Passed |
 
 ---
 
